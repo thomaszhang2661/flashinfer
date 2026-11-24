@@ -15,7 +15,8 @@ limitations under the License.
 """
 
 # Backend of the experimental SM90 NVFP4 paged decode: supported surface, validation, the JIT module and its
-# cache, workspace carving and the decode launch. The thin public entry point lives in flashinfer/decode.py.
+# cache, workspace carving and the two launches (append, decode). The thin public entry points live in
+# flashinfer/decode.py and flashinfer/page.py.
 
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ from typing import Optional, Tuple, Union
 import torch
 
 from .jit import gen_sm90_nvfp4_decode_module
-from .layout import HEAD_DIM, PAGE_BYTES
+from .layout import HEAD_DIM, PAGE_BYTES, page_tables
 
 # Supported surface (also stated in README.md and in the public docstrings).
 SUPPORTED_GROUP_SIZES = (4, 8)  # num_qo_heads // num_kv_heads
@@ -38,6 +39,11 @@ _WORKSPACE_ALIGN = 256
 @functools.cache
 def _module():
     return gen_sm90_nvfp4_decode_module().build_and_load()
+
+
+@functools.cache
+def _tables(device: torch.device) -> torch.Tensor:
+    return page_tables(device).contiguous()
 
 
 @functools.cache
@@ -121,6 +127,54 @@ def _carve(
         views.append(workspace[off : off + nbytes].view(dtype))
         off += _align(nbytes)
     return views
+
+
+def append(
+    append_key: torch.Tensor,
+    append_value: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    kv_cache: torch.Tensor,
+    k_scale: float,
+    v_scale: float,
+) -> None:
+    _check_device(append_key, "append_key")
+    if (
+        append_key.dtype not in (torch.float16, torch.bfloat16)
+        or append_value.dtype != append_key.dtype
+    ):
+        raise ValueError(
+            "append_key and append_value must both be float16 or both be bfloat16"
+        )
+    if (
+        append_key.dim() != 3
+        or append_key.shape[2] != HEAD_DIM
+        or append_value.shape != append_key.shape
+    ):
+        raise ValueError(
+            f"append_key / append_value must be [num_rows, num_kv_heads, {HEAD_DIM}] of equal shape"
+        )
+    if append_key.stride(-1) != 1 or append_value.stride(-1) != 1:
+        raise ValueError(
+            "append_key / append_value must be contiguous in the last dimension"
+        )
+    if slot_mapping.dtype not in (torch.int32, torch.int64) or slot_mapping.dim() != 1:
+        raise ValueError("slot_mapping must be a 1-D int32 or int64 tensor")
+    if append_key.shape[0] < slot_mapping.shape[0]:
+        raise ValueError("append_key must have at least slot_mapping.shape[0] rows")
+    check_kv_cache(kv_cache)
+    if kv_cache.shape[1] != append_key.shape[1]:
+        raise ValueError("kv_cache and append_key disagree on num_kv_heads")
+    k_scale = _check_global_scale("k_scale", k_scale)
+    v_scale = _check_global_scale("v_scale", v_scale)
+    _module().sm90_nvfp4_append_paged_kv_cache(
+        append_key,
+        append_value,
+        slot_mapping.contiguous(),
+        kv_cache,
+        _tables(kv_cache.device),
+        k_scale,
+        v_scale,
+    )
 
 
 def decode(

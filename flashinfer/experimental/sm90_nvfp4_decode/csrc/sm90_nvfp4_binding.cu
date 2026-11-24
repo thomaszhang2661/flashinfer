@@ -13,15 +13,79 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// TVM-FFI binding of the experimental SM90 NVFP4 paged decode (sm90_nvfp4_decode.cuh).
-// Destination-passing style: every output and workspace view is allocated by the Python backend
+// TVM-FFI bindings of the experimental SM90 NVFP4 paged decode (sm90_nvfp4_decode.cuh) and its
+// quantize-on-write append (sm90_nvfp4_append.cuh). Destination-passing style: every output and
+// workspace view is allocated by the Python backend
 // (flashinfer/experimental/sm90_nvfp4_decode/backend.py), which also validates shapes first; the
 // checks here are the last line of defence against misuse from other callers.
+#include "sm90_nvfp4_append.cuh"
 #include "sm90_nvfp4_decode.cuh"
 #include "tvm_ffi_utils.h"
 
 using tvm::ffi::Optional;
 using namespace flashinfer::sm90_nvfp4_decode;
+
+// append_key, append_value [>= nnz, num_kv_heads, 128] fp16/bf16 (last dim contiguous);
+// slot_mapping [nnz] int32/int64 (page * 64 + offset, negative = skip); kv_cache [num_pages,
+// num_kv_heads, 9216] uint8; tables [17664] int32 (layout.py page_tables); k_scale, v_scale: global
+// decode scales (> 0, finite).
+void sm90_nvfp4_append_paged_kv_cache(TensorView append_key, TensorView append_value,
+                                      TensorView slot_mapping, TensorView kv_cache,
+                                      TensorView tables, double k_scale, double v_scale) {
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(append_key);
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(append_value);
+  CHECK_INPUT(slot_mapping);
+  CHECK_INPUT_AND_TYPE(kv_cache, dl_uint8);
+  CHECK_INPUT_AND_TYPE(tables, dl_int32);
+  CHECK_DIM(3, append_key);
+  CHECK_DIM(3, append_value);
+  CHECK_DIM(1, slot_mapping);
+  CHECK_DIM(3, kv_cache);
+  CHECK_DEVICE(append_value, append_key);
+  CHECK_DEVICE(slot_mapping, append_key);
+  CHECK_DEVICE(kv_cache, append_key);
+  CHECK_DEVICE(tables, append_key);
+  TVM_FFI_ICHECK(append_key.dtype() == dl_float16 || append_key.dtype() == dl_bfloat16)
+      << "append_key must be float16 or bfloat16";
+  TVM_FFI_ICHECK(append_value.dtype() == append_key.dtype())
+      << "append_key and append_value must have the same dtype";
+  TVM_FFI_ICHECK(slot_mapping.dtype() == dl_int32 || slot_mapping.dtype() == dl_int64)
+      << "slot_mapping must be int32 or int64";
+  const int64_t nnz = slot_mapping.size(0);
+  const int64_t num_kv_heads = kv_cache.size(1);
+  TVM_FFI_ICHECK_GE(append_key.size(0), nnz);
+  TVM_FFI_ICHECK_GE(append_value.size(0), nnz);
+  TVM_FFI_ICHECK_EQ(append_key.size(1), num_kv_heads);
+  TVM_FFI_ICHECK_EQ(append_value.size(1), num_kv_heads);
+  TVM_FFI_ICHECK_EQ(append_key.size(2), kAppendHeadDim) << "head_dim must be 128";
+  TVM_FFI_ICHECK_EQ(append_value.size(2), kAppendHeadDim) << "head_dim must be 128";
+  TVM_FFI_ICHECK_EQ(kv_cache.size(2), kAppendPageBytes)
+      << "kv_cache must be [num_pages, num_kv_heads, 9216]";
+  TVM_FFI_ICHECK_EQ(tables.numel(), kTabSize) << "tables must hold " << kTabSize << " int32";
+  TVM_FFI_ICHECK(k_scale > 0.0 && v_scale > 0.0) << "k_scale and v_scale must be positive";
+
+  ffi::CUDADeviceGuard device_guard(append_key.device().device_id);
+  const cudaStream_t stream = get_stream(append_key.device());
+  auto ks = append_key.strides();
+  auto vs = append_value.strides();
+
+  bool success = DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(append_key.dtype(), c_type, [&] {
+    return DISPATCH_DLPACK_IDTYPE_TO_CTYPE(slot_mapping.dtype(), id_type, [&] {
+      cudaError_t status = Sm90Nvfp4AppendWithSlotMapping<c_type, id_type>(
+          static_cast<const c_type*>(append_key.data_ptr()),
+          static_cast<const c_type*>(append_value.data_ptr()),
+          static_cast<const id_type*>(slot_mapping.data_ptr()),
+          static_cast<uint8_t*>(kv_cache.data_ptr()), static_cast<const int*>(tables.data_ptr()),
+          static_cast<int>(nnz), static_cast<int>(num_kv_heads), kv_cache.size(0), ks[0], ks[1],
+          vs[0], vs[1], static_cast<float>(k_scale), static_cast<float>(v_scale), stream);
+      TVM_FFI_ICHECK(status == cudaSuccess)
+          << "sm90_nvfp4_append_paged_kv_cache failed: " << cudaGetErrorString(status);
+      return true;
+    });
+  });
+  TVM_FFI_ICHECK(success) << "sm90_nvfp4_append_paged_kv_cache: unsupported dtype "
+                          << append_key.dtype();
+}
 
 // q [batch, num_qo_heads, 128] bf16; kv_cache [num_pages, num_kv_heads, 9216] uint8; block_tables
 // [batch, max_pages] int32; seq_lens [batch] int32 (>= 1, <= 64 max_pages: a precondition, not
@@ -98,4 +162,5 @@ void sm90_nvfp4_paged_decode(TensorView q, TensorView kv_cache, TensorView block
       << "sm90_nvfp4_paged_decode failed: " << cudaGetErrorString(status);
 }
 
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(sm90_nvfp4_append_paged_kv_cache, sm90_nvfp4_append_paged_kv_cache);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(sm90_nvfp4_paged_decode, sm90_nvfp4_paged_decode);

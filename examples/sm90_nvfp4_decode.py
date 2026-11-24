@@ -16,9 +16,8 @@ limitations under the License.
 
 """Runnable example: experimental SM90 NVFP4 paged decode (H100 / H200).
 
-Writes the KV of two requests into 64-token NVFP4 pages with the reference packer of the layout contract
-(``layout.quantize`` + ``layout.pack_pages``, pure torch), then runs one decode step and compares with BF16 attention
-over the unquantized K/V.
+Writes the KV of two requests into 64-token NVFP4 pages with the quantize-on-write append, then runs one decode
+step and compares with BF16 attention over the unquantized K/V.
 
     python examples/sm90_nvfp4_decode.py
 """
@@ -28,7 +27,7 @@ import math
 import torch
 
 from flashinfer.decode import sm90_nvfp4_batch_decode_with_kv_cache
-from flashinfer.experimental.sm90_nvfp4_decode import layout
+from flashinfer.page import sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping
 
 
 def main():
@@ -37,21 +36,7 @@ def main():
     lens = [1000, 3000]
     pages_per_req = [(n + page - 1) // page for n in lens]
     num_pages = sum(pages_per_req)
-    # codes and E4M3 scale bytes per (page, kv head, offset), packed into the page layout at the end
-    codes = [
-        torch.zeros(
-            num_pages, num_kv_heads, page, head_dim, dtype=torch.uint8, device=dev
-        )
-        for _ in range(2)
-    ]
-    sfs = [
-        torch.zeros(
-            num_pages, num_kv_heads, page, head_dim // 16, dtype=torch.uint8, device=dev
-        )
-        for _ in range(2)
-    ]
-    # global decode scales: amax / (448 * 6), fixed per layer in a real deployment
-    k_scale = v_scale = 5.0 / 2688
+    kv_cache = torch.zeros(num_pages, num_kv_heads, 9216, dtype=torch.uint8, device=dev)
     block_tables = torch.zeros(
         len(lens), max(pages_per_req), dtype=torch.int32, device=dev
     )
@@ -64,14 +49,14 @@ def main():
         k = torch.randn(n, num_kv_heads, head_dim, device=dev, dtype=torch.bfloat16)
         v = torch.randn_like(k)
         pos = torch.arange(n, device=dev)
-        p, o = ids[pos // page], pos % page
-        for i, (x, scale) in enumerate(((k, k_scale), (v, v_scale))):
-            codes[i][p, :, o], sfs[i][p, :, o] = layout.quantize(x, scale)
+        slots = ids[pos // page] * page + pos % page
+        # global decode scales: amax / (448 * 6), fixed per layer in a real deployment
+        k_scale = v_scale = 5.0 / 2688
+        sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
+            k, v, slots, kv_cache, k_scale, v_scale
+        )
         keys.append(k)
         values.append(v)
-
-    # uint8 [num_pages, num_kv_heads, 9216]
-    kv_cache = layout.pack_pages(codes[0], sfs[0], codes[1], sfs[1])
 
     q = torch.randn(len(lens), num_qo_heads, head_dim, device=dev, dtype=torch.bfloat16)
     seq_lens = torch.tensor(lens, dtype=torch.int32, device=dev)

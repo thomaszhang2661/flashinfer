@@ -396,8 +396,9 @@ def sm90_nvfp4_batch_decode_with_kv_cache(
     r"""Paged GQA decode over an NVFP4 KV cache on SM90 (H100 / H200), one query token per request.
 
     The cache holds standard NVFP4 numbers (E2M1 codes, one E4M3 scale per 16 values, fp32 global scales
-    ``k_scale`` / ``v_scale``) in a write-time permuted page layout (contract and a pure-torch reference
-    packer in ``flashinfer/experimental/sm90_nvfp4_decode/``: ``README.md``, ``layout.py``). The kernel
+    ``k_scale`` / ``v_scale``) in a write-time permuted page layout written by
+    :func:`flashinfer.page.sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping` (contract and a
+    pure-torch reference packer in ``flashinfer/experimental/sm90_nvfp4_decode/``). The kernel
     streams pages with TMA, rebuilds FP16 K and V^T in registers by bit placement and runs both matrix
     products on ``wgmma``; split-KV partials are merged by a second kernel.
 

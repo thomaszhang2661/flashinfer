@@ -14,7 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-# Experimental SM90 (Hopper) paged decode over an NVFP4 KV cache in a write-time permuted page layout. The public
-# entry point is ``flashinfer.decode.sm90_nvfp4_batch_decode_with_kv_cache``; kernels, the page layout (with a
-# reference packer in ``layout.py``), validation and JIT registration live in this package. See README.md
+# Experimental SM90 (Hopper) paged decode over an NVFP4 KV cache in a write-time permuted page layout, with its
+# quantize-on-write append. The public entry points are ``flashinfer.decode.sm90_nvfp4_batch_decode_with_kv_cache``
+# and ``flashinfer.page.sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping``; kernels, the page layout
+# (with a reference packer in ``layout.py``), validation and JIT registration live in this package. See README.md
 # (tracking issue: TBD).

@@ -18,6 +18,10 @@ limitations under the License.
 
 - layout: the page-local position tables are permutations, and the reference packer inverts the unpacker (CPU,
   no kernels);
+- append: codes and E4M3 scale bytes are bit-identical to the stable
+  ``nvfp4_quantize_append_paged_kv_cache_with_slot_mapping`` (NHD, 64-token pages) after undoing the layout, for
+  bulk (prefill-like) and token-by-token (decode-like) writes, fp16 and bf16, int32 and int64 slots, padding slots;
+  split calls equal one call; append then decode;
 - decode: caches written by the reference packer (``layout.quantize`` + ``layout.pack_pages``), against an FP32
   reference over the dequantized cache, with ragged lengths, shuffled pages, poisoned (0xFF = NaN-scale) bytes past
   every sequence end, G = 4 and 8, several split counts; LSE in base 2;
@@ -75,6 +79,12 @@ def _ragged(lens, num_pages_extra=5, seed=0, device="cuda"):
 def _global_scale(x):
     """A global decode scale as a runtime would calibrate it: amax / (448 * 6)."""
     return float(x.abs().amax().float().item()) / (448.0 * 6.0)
+
+
+def _nhd_codes(packed):
+    """Stable NHD packed cache [..., 64] uint8 (low nibble = even dim) -> codes [..., 128] uint8."""
+    lo, hi = packed & 0xF, packed >> 4
+    return torch.stack([lo, hi], -1).reshape(*packed.shape[:-1], D)
 
 
 def _write_cache(num_pages, num_kv_heads, slots, key, value, k_scale, v_scale):
@@ -196,6 +206,129 @@ def test_quantize_matches_the_nvfp4_rule():
     assert torch.signbit(vals[1]) and codes[0, 1].item() == 8  # signed zero kept
     # all-zero group: sf = 0, codes 0
     assert int(sf[0, 1]) == 0 and codes[0, 16:].eq(0).all()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# append
+
+
+@requires_sm90
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("mode", ["bulk", "token_by_token"])
+def test_append_bit_exact_vs_stable_nvfp4_append(dtype, slot_dtype, mode):
+    from flashinfer.page import (
+        nvfp4_quantize_append_paged_kv_cache_with_slot_mapping,
+        sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping,
+    )
+
+    torch.manual_seed(0)
+    dev = "cuda"
+    H = 8
+    lens = [1, 63, 64, 65, 200, 777]
+    num_pages, bt, slots = _ragged(lens, device=dev)
+    N = slots.numel()
+    key = (torch.randn(N, H, D, device=dev) * 3).to(dtype)
+    value = torch.randn(N, H, D, device=dev).to(dtype)
+    key[::17] = 0  # all-zero blocks (sf = 0)
+    key[1::29, :, :16] *= 1e-3  # small blocks (E4M3 subnormal scales)
+    k_scale, v_scale = _global_scale(key), _global_scale(value)
+    slots = slots.to(slot_dtype)
+    # padding rows (negative slots) are ignored
+    padded = torch.cat([slots, torch.full((3,), -1, dtype=slot_dtype, device=dev)])
+    key_p = torch.cat([key, key[:3]])
+    value_p = torch.cat([value, value[:3]])
+
+    ours = _pool(num_pages, H, dev, fill=0)
+    if mode == "bulk":
+        sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
+            key_p, value_p, padded, ours, k_scale, v_scale
+        )
+    else:  # one row per call: the V words are shared with neighbours, written with atomics
+        for i in range(N):
+            sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
+                key[i : i + 1],
+                value[i : i + 1],
+                slots[i : i + 1],
+                ours,
+                k_scale,
+                v_scale,
+            )
+
+    k_nhd = torch.zeros(num_pages, PAGE, H, D // 2, dtype=torch.uint8, device=dev)
+    v_nhd = torch.zeros_like(k_nhd)
+    ks_nhd = torch.zeros(
+        num_pages, PAGE, H, D // 16, dtype=torch.uint8, device=dev
+    ).view(torch.float8_e4m3fn)
+    vs_nhd = torch.zeros_like(ks_nhd)
+    nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
+        key_p,
+        value_p,
+        padded,
+        (k_nhd, v_nhd),
+        (ks_nhd, vs_nhd),
+        k_scale,
+        v_scale,
+        kv_layout="NHD",
+    )
+
+    kc, ks, vc, vs = layout.unpack_pages(ours)  # [P, H, 64, .]
+    s = slots.long()
+    p, o = s // PAGE, s % PAGE
+    assert torch.equal(kc[p, :, o], _nhd_codes(k_nhd[p, o]))
+    assert torch.equal(vc[p, :, o], _nhd_codes(v_nhd[p, o]))
+    assert torch.equal(ks[p, :, o], ks_nhd[p, o].view(torch.uint8))
+    assert torch.equal(vs[p, :, o], vs_nhd[p, o].view(torch.uint8))
+
+
+@requires_sm90
+def test_append_split_calls_match_one_call():
+    """Writing a page's tokens in two interleaved calls gives the same bytes as one call."""
+    from flashinfer.page import (
+        sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping as append,
+    )
+
+    torch.manual_seed(1)
+    dev, H = "cuda", 4
+    key = torch.randn(PAGE * 2, H, D, device=dev, dtype=torch.bfloat16)
+    value = torch.randn_like(key)
+    slots = torch.arange(PAGE * 2, device=dev, dtype=torch.int64)
+    one = _pool(2, H, dev, fill=0)
+    append(key, value, slots, one, 0.01, 0.01)
+    two = _pool(2, H, dev, fill=0)
+    even, odd = slots[0::2], slots[1::2]
+    append(key[0::2], value[0::2], even, two, 0.01, 0.01)
+    append(key[1::2], value[1::2], odd, two, 0.01, 0.01)
+    assert torch.equal(one, two)
+
+
+@requires_sm90
+@pytest.mark.parametrize("G", [4, 8])
+def test_append_then_decode(G):
+    """The write path of a server: the append kernel fills the cache, the decode reads it."""
+    from flashinfer.decode import sm90_nvfp4_batch_decode_with_kv_cache
+    from flashinfer.page import (
+        sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping,
+    )
+
+    torch.manual_seed(5)
+    dev, H = "cuda", 2
+    lens = [64, 65, 1000]
+    num_pages, bt, slots = _ragged(lens, device=dev)
+    key = torch.randn(slots.numel(), H, D, device=dev, dtype=torch.bfloat16)
+    value = torch.randn_like(key)
+    k_scale, v_scale = _global_scale(key), _global_scale(value)
+    cache = _pool(num_pages, H, dev, fill=0xFF)
+    sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
+        key, value, slots, cache, k_scale, v_scale
+    )
+    seq_lens = torch.tensor(lens, dtype=torch.int32, device=dev)
+    q = torch.randn(len(lens), H * G, D, device=dev, dtype=torch.bfloat16)
+    out = sm90_nvfp4_batch_decode_with_kv_cache(
+        q, cache, None, bt, seq_lens, k_scale, v_scale
+    )
+    ref, _ = _reference(q, cache, bt, seq_lens, k_scale, v_scale, 1.0 / math.sqrt(D))
+    assert ((out.float() - ref).abs().max() / ref.abs().max()).item() < 1e-2
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -342,3 +475,17 @@ def test_decode_rejects_bad_global_scale(bad_scale):
         sm90_nvfp4_batch_decode_with_kv_cache(
             q, _pool(1, H, dev), None, bt, seq_lens, bad_scale, 1.0
         )
+
+
+@requires_sm90
+@pytest.mark.parametrize("bad_scale", [0.0, -1.0, float("nan"), float("inf")])
+def test_append_rejects_bad_global_scale(bad_scale):
+    from flashinfer.page import (
+        sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping as append,
+    )
+
+    dev, H = "cuda", 2
+    key = torch.randn(1, H, D, device=dev, dtype=torch.bfloat16)
+    slots = torch.zeros(1, dtype=torch.int64, device=dev)
+    with pytest.raises(ValueError):
+        append(key, key, slots, _pool(1, H, dev), bad_scale, 1.0)

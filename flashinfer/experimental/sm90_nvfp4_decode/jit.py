@@ -28,10 +28,11 @@ _SOURCES = ("sm90_nvfp4_binding.cu",)
 
 
 def gen_sm90_nvfp4_decode_module() -> JitSpec:
-    """JIT spec of the paged decode and split-merge kernels (one library, ``sm_90a`` only).
+    """JIT spec of the paged decode, split-merge and append kernels (one library, ``sm_90a`` only).
 
     The kernels use ``wgmma``, ``cp.async.bulk`` and ``cvt.rn.f16x2.e4m3x2``, so they are built for ``sm_90a``
-    alone. Fast math stays at the FlashInfer default (on).
+    alone. Fast math stays at the FlashInfer default (on), the same setting as the stable ``page`` module: the
+    append then rounds exactly like ``nvfp4_quantize_append_paged_kv_cache_with_slot_mapping``.
     """
     return gen_jit_spec(
         "sm90_nvfp4_decode",

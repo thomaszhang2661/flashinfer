@@ -20,7 +20,7 @@ from typing import Optional, Tuple, Union
 
 import torch
 
-from .api_logging import flashinfer_api
+from .api_logging import flashinfer_api, flashinfer_experimental_api
 from .trace.templates.page import (
     append_paged_kv_cache_trace,
     append_paged_mla_kv_cache_trace,
@@ -1077,6 +1077,47 @@ def nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
         TensorLayout[kv_layout].value,
         nvfp4_4over6 is not None,
     )
+
+
+@flashinfer_experimental_api(feature="SM90 NVFP4 paged decode (permuted page layout)")
+def sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
+    append_key: torch.Tensor,
+    append_value: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    kv_cache: torch.Tensor,
+    k_scale: float,
+    v_scale: float,
+) -> None:
+    r"""Quantize K/V rows to NVFP4 and write them by slot mapping into the page layout of
+    :func:`flashinfer.decode.sm90_nvfp4_batch_decode_with_kv_cache`.
+
+    The numbers are those of :func:`nvfp4_quantize_append_paged_kv_cache_with_slot_mapping` (E2M1 codes,
+    one E4M3 scale per 16 values, ``k_scale`` / ``v_scale`` as global decode scales; codes and scale bytes
+    are bit-identical); only the byte layout differs: 64-token pages, one 9216-byte block per
+    ``(page, kv head)`` holding K codes, K scales, V codes and V scales in the order the SM90 decode kernel
+    loads them. See ``flashinfer/experimental/sm90_nvfp4_decode/README.md`` for the layout contract.
+
+    Parameters
+    ----------
+    append_key : torch.Tensor
+        ``[num_rows, num_kv_heads, 128]`` float16 or bfloat16 (last dimension contiguous).
+    append_value : torch.Tensor
+        Same shape and dtype as ``append_key``.
+    slot_mapping : torch.Tensor
+        int32 or int64 ``[nnz]``, ``nnz <= num_rows``; ``slot = page_id * 64 + offset``. Negative and
+        out-of-range slots are ignored.
+    kv_cache : torch.Tensor
+        Caller-owned uint8 ``[num_pages, num_kv_heads, 9216]``, updated in place.
+    k_scale, v_scale : float
+        Positive finite global decode scales.
+
+    Notes
+    -----
+    Experimental, SM90 (``sm_90a``) only, head dimension 128 only.
+    """
+    from .experimental.sm90_nvfp4_decode.backend import append
+
+    append(append_key, append_value, slot_mapping, kv_cache, k_scale, v_scale)
 
 
 def _normalize_fp8_dtype(kv_data_type: Union[str, torch.dtype]) -> int:

@@ -1,14 +1,16 @@
 # Experimental SM90 NVFP4 paged decode (permuted page layout)
 
 Both the API and its backend are experimental and may change or disappear without
-deprecation. Calling the entry point is the opt-in (one `ExperimentalWarning` per
+deprecation. Calling either entry point is the opt-in (one `ExperimentalWarning` per
 process); there is no automatic backend selection, no autotuning and no trace-apply.
 JIT-only (never registered in `flashinfer/aot.py`). Tracking issue: TBD.
 
 ## What it is
 
-Paged GQA decode over an NVFP4 KV cache on SM90 (H100 / H200):
+Paged GQA decode over an NVFP4 KV cache on SM90 (H100 / H200), plus the quantize-on-write
+append that fills the cache:
 
+- `flashinfer.page.sm90_nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(append_key, append_value, slot_mapping, kv_cache, k_scale, v_scale)`
 - `flashinfer.decode.sm90_nvfp4_batch_decode_with_kv_cache(query, kv_cache, workspace_buffer, block_tables, seq_lens, k_scale, v_scale, *, sm_scale=None, num_splits=None, out=None, lse=None, return_lse=False)`
 
 FlashInfer has no fast NVFP4-KV decode on SM90 today (NVFP4 KV runs on `fa2` there, slower
@@ -17,11 +19,10 @@ by bit placement (no lookup tables, no shuffles) and runs both products on `wgmm
 
 **Numbers are standard NVFP4**: E2M1 codes, one E4M3 scale per 16 values, an fp32 global
 decode scale per tensor (`k_scale`, `v_scale`), the numbers that
-`nvfp4_quantize_append_paged_kv_cache_with_slot_mapping` writes; only the byte layout differs.
-Caches are written here by the pure-torch reference packer of the layout (`layout.quantize` +
-`layout.pack_pages`); a CUDA quantize-on-write append for this layout, bit-identical in codes and
-scale bytes to the stable NVFP4 append, is a follow-up PR. Why a separate API and not a backend of
-an existing one: the page layout is a different contract from the stable NVFP4 cache
+`nvfp4_quantize_append_paged_kv_cache_with_slot_mapping` writes: the append's codes and scale
+bytes are bit-identical to it (tested); only the byte layout differs. The layout also has a
+pure-torch reference packer (`layout.quantize` + `layout.pack_pages`). Why a separate API and not a
+backend of an existing one: the page layout is a different contract from the stable NVFP4 cache
 (`paged_kv_cache` + `kv_cache_sf`), so the decode cannot read caches written by the stable append
 and vice versa.
 
@@ -34,6 +35,7 @@ and vice versa.
 | query heads per kv head | 4 or 8 |
 | page size | 64 tokens |
 | query / output | bfloat16 (query is rounded to float16 inside the kernel) |
+| append input | float16 or bfloat16, last dim contiguous; slots int32 or int64 |
 | query tokens per request | 1 |
 | LSE | optional output, base 2 (FlashInfer convention) |
 
@@ -65,9 +67,10 @@ pages from `(page, head, offset, dim)` codes and scale bytes, `layout.unpack_pag
 ## Example
 
 See `examples/sm90_nvfp4_decode.py`. Tests: `tests/experimental/test_sm90_nvfp4_decode.py`
-(packer round trip; decode vs an FP32 reference with ragged lengths, shuffled pages and NaN-poisoned
-tails; CUDA Graph replay; rejected inputs). Benchmark: `benchmarks/bench_sm90_nvfp4_decode.py` (vs XQA FP8,
-fa2 FP8 and fa2 NVFP4 on the same GPU).
+(append bit-exact vs the stable append; append then decode; packer round trip; decode vs an FP32
+reference with ragged lengths, shuffled pages and NaN-poisoned tails; CUDA Graph replay; rejected
+inputs). Benchmark: `benchmarks/bench_sm90_nvfp4_decode.py` (vs XQA FP8, fa2 FP8 and fa2 NVFP4 on
+the same GPU).
 
 ## Workspace and CUDA Graphs
 
